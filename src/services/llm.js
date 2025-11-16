@@ -2,8 +2,9 @@ import { ChatOllama } from '@langchain/ollama';
 import { PromptTemplate } from '@langchain/core/prompts';
 
 // Use Ollama for fast, local LLM inference
-// Default model: phi3 (small, fast) or llama3.2 (better quality)
-const DEFAULT_MODEL = import.meta.env.VITE_OLLAMA_MODEL ?? 'phi3';
+// Default model: llama3.1:8b (best quality, excellent at following JSON instructions)
+// Alternative: llama3.2 (smaller, ~2GB) or phi3 (faster but less reliable for structured output)
+const DEFAULT_MODEL = import.meta.env.VITE_OLLAMA_MODEL ?? 'llama3.1:8b';
 const OLLAMA_BASE_URL = import.meta.env.VITE_OLLAMA_BASE_URL ?? 'http://localhost:11434';
 
 let llmInstance;
@@ -17,7 +18,7 @@ const getLLM = (onStatus) => {
     llmInstance = new ChatOllama({
       model: DEFAULT_MODEL,
       baseUrl: OLLAMA_BASE_URL,
-      temperature: 0.3,
+      temperature: 0.2, // Lower temperature for more deterministic, less hallucinatory outputs
     });
   }
   return llmInstance;
@@ -29,16 +30,28 @@ const parseJSONBlock = (content) => {
   // Remove any leading/trailing text that's not JSON
   let cleaned = content.trim();
   
+  // Remove any markdown code block markers
+  cleaned = cleaned.replace(/^```(?:json)?\s*/gm, '').replace(/\s*```$/gm, '');
+  
   // Try to extract JSON from markdown code blocks
   const jsonMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
   if (jsonMatch) {
     cleaned = jsonMatch[1].trim();
   }
   
-  // Try to find JSON object boundaries
-  const jsonObjectMatch = cleaned.match(/\{[\s\S]*\}/);
-  if (jsonObjectMatch) {
-    cleaned = jsonObjectMatch[0];
+  // Try to find JSON object boundaries - look for first { and last }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+  }
+  
+  // If we still don't have a valid JSON structure, try to find any JSON-like structure
+  if (!cleaned.startsWith('{') || !cleaned.endsWith('}')) {
+    const jsonObjectMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (jsonObjectMatch) {
+      cleaned = jsonObjectMatch[0];
+    }
   }
   
   // Fix common JSON issues - do this in multiple passes
@@ -121,17 +134,79 @@ const parseJSONBlock = (content) => {
         return JSON.parse(fixedJson);
       }
     } catch (e2) {
-      // Last resort: try to extract just the summary field
+      // Try to extract individual fields using regex
       const summaryMatch = cleaned.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-      if (summaryMatch) {
-        return {
-          summary: summaryMatch[1].replace(/\\n/g, ' ').replace(/\\r/g, ' ').replace(/\\t/g, ' '),
+      const speakersMatch = cleaned.match(/"speakers"\s*:\s*\[([\s\S]*?)\]/);
+      const actionItemsMatch = cleaned.match(/"action_items"\s*:\s*\[([\s\S]*?)\]/);
+      const decisionsMatch = cleaned.match(/"decisions"\s*:\s*\[([\s\S]*?)\]/);
+      
+      if (summaryMatch && summaryMatch[1].trim().length > 10) {
+        // Only use if summary is substantial (more than just "{")
+        const summaryText = summaryMatch[1]
+          .replace(/\\n/g, ' ')
+          .replace(/\\r/g, ' ')
+          .replace(/\\t/g, ' ')
+          .replace(/\\"/g, '"')
+          .trim();
+        
+        if (summaryText.length < 10) {
+          // Summary is too short, likely a parsing error
+          console.warn('Extracted summary is too short, likely invalid:', summaryText);
+          return null;
+        }
+        
+        const result = {
+          summary: summaryText,
           action_items: [],
           decisions: [],
           speakers: [],
         };
+        
+        // Try to extract action items
+        if (actionItemsMatch) {
+          try {
+            const itemsStr = '[' + actionItemsMatch[1] + ']';
+            const items = JSON.parse(itemsStr);
+            if (Array.isArray(items)) {
+              result.action_items = items.map(item => typeof item === 'string' ? item : String(item));
+            }
+          } catch (e) {
+            // Extract action items manually
+            const itemMatches = actionItemsMatch[1].match(/"([^"]+)"/g);
+            if (itemMatches) {
+              result.action_items = itemMatches.map(m => m.slice(1, -1));
+            }
+          }
+        }
+        
+        // Try to extract decisions
+        if (decisionsMatch) {
+          try {
+            const decisionsStr = '[' + decisionsMatch[1] + ']';
+            const decisions = JSON.parse(decisionsStr);
+            if (Array.isArray(decisions)) {
+              result.decisions = decisions.map(d => typeof d === 'string' ? d : String(d));
+            }
+          } catch (e) {
+            // Extract decisions manually
+            const decisionMatches = decisionsMatch[1].match(/"([^"]+)"/g);
+            if (decisionMatches) {
+              result.decisions = decisionMatches.map(m => m.slice(1, -1));
+            }
+          }
+        }
+        
+        console.warn('Partially parsed LLM JSON output - extracted summary and some fields', {
+          summaryLength: result.summary.length,
+          actionItemsCount: result.action_items.length,
+          decisionsCount: result.decisions.length,
+        });
+        
+        return result;
       }
-      console.warn('Failed to parse LLM JSON output', error, 'Cleaned:', cleaned.substring(0, 200));
+      
+      console.warn('Failed to parse LLM JSON output', error, 'Cleaned (first 500 chars):', cleaned.substring(0, 500));
+      console.warn('Full content (first 1000 chars):', content.substring(0, 1000));
     }
     return null;
   }
@@ -195,60 +270,124 @@ export const summarizeTranscript = async ({ transcript, onStatus }) => {
     const isLastChunk = i === chunks.length - 1;
     
     const prompt = PromptTemplate.fromTemplate(`
-You are EchoMeet, an AI meeting assistant specializing in detailed meeting analysis and speaker identification. Analyze this meeting transcript {chunk_info} and extract comprehensive information with precise speaker differentiation.
+You are EchoMeet, an intelligent meeting summarization AI similar to Read.ai and Fireflies.ai. Your goal is to create comprehensive, professional meeting summaries that capture all essential information, identify speakers accurately, extract action items, and document decisions - all while maintaining absolute accuracy to the transcript.
+
+{format_instructions}
+
+CRITICAL: You MUST return ONLY valid JSON. No text before or after. Start with {{ and end with }}.
 
 Transcript:
 {transcript}
 
-{format_instructions}
+CRITICAL ANTI-HALLUCINATION RULES:
+- ONLY use information explicitly stated in the transcript above
+- DO NOT infer, assume, or add details that are not directly mentioned
+- DO NOT make up technical terms, numbers, or specific values that aren't in the transcript
+- If a detail is unclear or not mentioned, do not include it or use vague language like "discussed" or "mentioned"
+- Use the exact terminology from the transcript (e.g., if they say "pH 122", use "pH 122" not "pH levels at 122")
+- Paraphrase accurately - stay true to what was actually said, not what you think was meant
+- When summarizing technical content, use the exact terms and numbers from the transcript
 
-IMPORTANT: Return ONLY valid JSON. Do not include any text before or after the JSON.
+CRITICAL JSON FORMAT REQUIREMENTS:
+- You MUST return ONLY valid JSON - no text before or after
+- Start your response with an opening brace and end with a closing brace
+- All keys must be in double quotes
+- All string values must be in double quotes
+- Escape all quotes inside strings with \\"
+- Use \\n for newlines in strings (not actual newlines)
+- Use commas to separate array items and object properties
+- Do NOT include any explanatory text, markdown, or code blocks
+- Your entire response must be parseable as JSON
 
-SPEAKER IDENTIFICATION - Analyze the transcript carefully to identify different speakers. Look for these indicators:
-1. First-person references ("I", "my", "me") that change context - each unique "I" perspective likely indicates a different speaker
-2. Direct references to others ("you", "Boba", names mentioned) - the person being referenced is likely a different speaker
-3. Questions and responses - questions and answers typically come from different speakers
-4. Different technical vocabulary, speaking patterns, or expertise areas
-5. Phrases like "correct me if I'm wrong", "I think", "what I was talking about" - these indicate speaker boundaries
-6. Topic shifts or different perspectives on the same topic
-7. Mentions of actions by others ("Boba prompted me", "we discussed") - indicates multiple speakers
-8. Different levels of knowledge or familiarity with topics
+INTELLIGENT SPEAKER IDENTIFICATION - You must carefully analyze the transcript to identify ALL speakers. This is critical for professional meeting summaries.
+
+Detection Strategies:
+1. **First-person perspective shifts**: When "I", "my", "me" changes context or refers to different people/actions
+2. **Direct address patterns**: "you", names (e.g., "Boba", "Sarah"), or titles indicate different speakers
+3. **Conversational flow**: Questions followed by answers, statements followed by responses
+4. **Speaking style differences**: Vocabulary level, technical depth, formality, accent patterns (if detectable in text)
+5. **Contextual markers**: "As I mentioned", "what you said", "let me add", "going back to your point"
+6. **Topic ownership**: Different speakers often own different topics or areas of expertise
+7. **Action attribution**: "Boba will handle", "I'll take care of", "you should" - these indicate speaker changes
+8. **Agreement/disagreement patterns**: "I agree", "actually", "but", "however" often indicate new speakers
+
+IMPORTANT: 
+- If the transcript appears to be from a single speaker (monologue, presentation, solo recording), identify only one speaker
+- If multiple speakers are present, identify ALL of them - even if they speak briefly
+- Use actual names when mentioned in the transcript
+- If names aren't available, use descriptive labels: "Speaker 1", "Speaker 2", "Team Lead", "Presenter", etc.
+- Be confident in speaker identification - if uncertain, err on the side of fewer speakers rather than creating false distinctions
+
+ACTION ITEM EXTRACTION - Carefully extract ALL action items from the transcript. Look for:
+- Explicit statements: "I will...", "we need to...", "next steps are...", "action items", "todo", "we should..."
+- Commitments: "I'll do...", "let me...", "I'm going to...", "we'll..."
+- Assignments: "can you...", "could you...", "please...", "[Name] will..."
+- Plans: "we're going to...", "the plan is to...", "we decided to..."
+- Follow-ups: "I'll get back to...", "I'll share...", "I'll update..."
+- Include the full context of what needs to be done and who is responsible if mentioned
+
+DECISION EXTRACTION - Extract ALL decisions made. Look for:
+- Explicit decisions: "we decided", "we agreed", "it was decided", "we will", "we're going with"
+- Choices made: "we chose", "we selected", "we're using", "we'll use"
+- Resolutions: "we resolved", "we concluded", "we determined"
+- Include what was decided, why if mentioned, and who made the decision if specified
 
 Return a JSON object with this exact structure:
 {{
-  "summary": "A very detailed 8-12 sentence paragraph that comprehensively summarizes this section. Include ALL key topics discussed, important points made, context, background information, technical details, methodologies mentioned, results discussed, problems identified, solutions proposed, and notable details. When possible, attribute specific points to speakers (e.g., 'Speaker A explained that...', 'The team identified...', 'Speaker B noted that...'). Be thorough, specific, and include as much relevant detail as possible.",
+  "summary": "A comprehensive, intelligent meeting summary (15-25 sentences) written in the style of professional meeting platforms like Read.ai and Fireflies.ai. This should be a detailed, well-structured narrative that: (1) Provides context and background for the meeting, (2) Documents ALL major topics, discussions, and decisions, (3) Includes technical details, methodologies, results, problems, and solutions when mentioned, (4) Attributes contributions to specific speakers when possible, (5) Captures the flow and progression of the conversation, (6) Highlights key insights and important points, (7) Documents questions asked and answers provided. Write in a professional, clear style that someone reading later would understand the full context and outcomes. Use ONLY information from the transcript - be comprehensive but never add details that aren't explicitly stated.",
   "speakers": [
     {{
-      "name": "Speaker 1" or actual name if mentioned (e.g., "Boba", "Person A"),
-      "role": "Inferred role, title, or expertise area if identifiable (e.g., 'Data Scientist', 'Team Lead', 'Researcher')",
-      "summary": "A detailed 3-5 sentence summary of this speaker's contributions. Include their main points, concerns, technical contributions, questions they asked, answers they provided, methodologies they discussed, results they shared, problems they identified, and any specific insights or expertise they demonstrated. Be specific and detailed.",
-      "action_items": ["Specific action item assigned to or mentioned by this speaker", "Another action item from this speaker"]
+      "name": "Speaker name (use actual name if mentioned, otherwise descriptive label like 'Speaker 1', 'Presenter', 'Team Lead')",
+      "role": "Role or title ONLY if explicitly stated or very clearly inferable (e.g., 'Project Manager', 'Data Scientist', 'CEO'). If uncertain, use null.",
+      "summary": "A comprehensive 5-8 sentence summary of this speaker's contributions throughout this section. Include: their main points and arguments, questions they asked, answers they provided, technical contributions, concerns raised, solutions proposed, results shared, methodologies discussed, and any unique insights. Be thorough and specific - capture the essence of what this speaker contributed. Use ONLY what they actually said in the transcript.",
+      "action_items": ["Action item 1 with full context", "Action item 2 with full context"]
     }}
   ],
-  "action_items": ["General action items not assigned to specific speakers"],
-  "decisions": ["Decision 1 with context", "Decision 2 with context"]
+  "action_items": ["General action items not assigned to specific speakers (include full context)"],
+  "decisions": ["Decision 1 with full context including who decided and why if mentioned", "Decision 2 with full context"]
 }}
 
-Rules:
-- summary must be VERY detailed and comprehensive (8-12 sentences minimum) - include technical details, methodologies, results, problems, solutions
-- Include ALL key topics, discussions, context, background information, and important details
-- Identify ALL different speakers - look for every speaker change, even subtle ones
-- For each speaker, provide a detailed 3-5 sentence summary of their contributions, including specific points they made
-- Extract ALL action items and attribute them to the correct speaker when possible
-- If a name is mentioned (like "Boba"), use that name for the speaker
-- If you cannot identify a name, use descriptive labels like "Speaker 1", "Speaker 2", "Researcher", "Team Member", etc.
-- action_items must be an array of strings - be specific about what needs to be done
-- decisions must be an array of strings with context about what was decided
-- CRITICAL: All string values must be properly escaped. Use \\n for newlines, escape all quotes with \\", and ensure valid JSON syntax
-- Do not include actual newlines or unescaped quotes in string values
+QUALITY STANDARDS (Like Read.ai/Fireflies.ai):
+- **Summary Quality**: 15-25 sentences, professional tone, comprehensive coverage, clear structure, easy to scan
+- **Speaker Accuracy**: Identify ALL speakers correctly. If single speaker, identify one. If multiple, identify all. Use names when available.
+- **Action Items**: Extract EVERY action item with full context - what, who (if mentioned), when (if mentioned), why (if mentioned)
+- **Decisions**: Document ALL decisions with context - what was decided, by whom, why, and any conditions
+- **Completeness**: Include ALL major topics, technical details, methodologies, results, problems, solutions, questions, and answers
+- **Attribution**: Attribute statements, questions, and contributions to specific speakers when possible
+- **Accuracy**: Use ONLY information from the transcript - never infer, assume, or add details
+- **Terminology**: Use exact terms and numbers from the transcript - preserve technical accuracy
+- **Structure**: Write in a logical flow that tells the story of the meeting from start to finish
 
-JSON:`);
+TECHNICAL REQUIREMENTS:
+- summary: 15-25 sentences, comprehensive and detailed
+- speakers: Array of speaker objects, each with name, role (if known), summary (5-8 sentences), and action_items array
+- action_items: Array of strings with full context
+- decisions: Array of strings with full context
+- CRITICAL: All string values must be properly escaped. Use \\n for newlines, escape all quotes with \\", ensure valid JSON syntax
+- Your response must start with an opening brace and end with a closing brace - no other text
+
+EXAMPLE OF CORRECT JSON FORMAT:
+{{
+  "summary": "A detailed summary paragraph here with escaped quotes like \\"example\\" and newlines as \\n",
+  "speakers": [
+    {{
+      "name": "Speaker 1",
+      "role": "Data Scientist",
+      "summary": "Speaker 1 discussed...",
+      "action_items": ["Action item 1", "Action item 2"]
+    }}
+  ],
+  "action_items": ["General action 1"],
+  "decisions": ["Decision 1"]
+}}
+
+Remember: Return ONLY valid JSON. No explanations, no markdown, no code blocks. Just the JSON object starting with {{ and ending with }}.`);
 
     const formatInstructions = isLongTranscript && !isLastChunk
-      ? 'This is part of a longer meeting. Provide a VERY detailed summary of this section (8-12 sentences), including ALL key topics, discussions, technical details, methodologies, results, problems, solutions, and important points. Identify all speakers and their specific contributions.'
+      ? 'This is part of a longer meeting. Create an intelligent, comprehensive summary of this section (15-25 sentences) in the style of Read.ai/Fireflies.ai. Include ALL key topics, discussions, technical details, methodologies, results, problems, solutions, questions, and answers. Identify ALL speakers accurately and document their contributions. Extract ALL action items with full context and attribute to speakers when possible. Document ALL decisions with context. Write professionally and comprehensively, but use ONLY information from the transcript.'
       : isLongTranscript && isLastChunk
-      ? 'This is the final section of a long meeting. Provide a VERY detailed summary (8-12 sentences) including any overall conclusions, final discussions, wrap-up points, action items, and decisions. Identify all speakers and their contributions.'
-      : 'Provide a comprehensive, VERY detailed summary of the entire meeting (8-12 sentences). Include ALL key topics, discussions, context, background information, technical details, methodologies, results, problems, solutions, and important details. Identify all speakers and attribute specific points to them.';
+      ? 'This is the final section of a long meeting. Create an intelligent, comprehensive summary (15-25 sentences) in the style of Read.ai/Fireflies.ai, including ALL overall conclusions, final discussions, wrap-up points, action items, and decisions. Identify all speakers and their contributions. Extract all action items and decisions with full context. Write professionally and comprehensively, but use ONLY information from the transcript.'
+      : 'Create an intelligent, comprehensive meeting summary (15-25 sentences) in the style of Read.ai/Fireflies.ai. Include ALL key topics, discussions, technical details, methodologies, results, problems, solutions, questions, and answers. Identify ALL speakers accurately (single speaker if monologue, all speakers if multi-person). Attribute contributions to specific speakers. Extract ALL action items with full context. Document ALL decisions with context. Write in a professional, clear style that captures the full meeting context. Use ONLY information from the transcript.';
 
     const formattedPrompt = await prompt.format({
       transcript: chunk,
@@ -259,6 +398,11 @@ JSON:`);
     try {
       const response = await llm.invoke(formattedPrompt);
       const content = response.content?.toString() ?? '';
+      
+      // Log raw response for debugging if it's suspiciously short or starts with just {
+      if (content.trim().length < 100 || content.trim().startsWith('{') && !content.includes('"summary"')) {
+        console.warn(`Suspicious LLM response for chunk ${i + 1} (first 500 chars):`, content.substring(0, 500));
+      }
       
       const data = parseJSONBlock(content);
       
@@ -366,7 +510,14 @@ JSON:`);
     }
 
     const consolidationPrompt = PromptTemplate.fromTemplate(`
-You are EchoMeet. Consolidate these meeting summaries into one comprehensive, VERY detailed summary with precise speaker-specific information.
+You are EchoMeet, an intelligent meeting summarization AI similar to Read.ai and Fireflies.ai. Consolidate these meeting summaries into one comprehensive, professional summary that captures the full meeting context, all speakers, and all outcomes.
+
+CRITICAL ANTI-HALLUCINATION RULES:
+- ONLY use information from the summaries provided below
+- DO NOT add new information, infer details, or make assumptions
+- DO NOT combine information in ways that create new facts not present in the original summaries
+- If information is unclear or missing, do not fill in gaps - use only what is explicitly stated
+- Maintain accuracy - synthesize what was said, don't create new content
 
 Summaries from all sections:
 {summaries}
@@ -380,38 +531,64 @@ All Action Items:
 All Decisions:
 {decisions}
 
-IMPORTANT: Return ONLY valid JSON. Do not include any text before or after the JSON.
+CRITICAL JSON FORMAT REQUIREMENTS:
+- You MUST return ONLY valid JSON - no text before or after
+- Start your response with an opening brace and end with a closing brace
+- All keys must be in double quotes
+- All string values must be in double quotes
+- Escape all quotes inside strings with \\"
+- Use \\n for newlines in strings (not actual newlines)
+- Your entire response must be parseable as JSON
 
 Return a JSON object with this exact structure:
 {{
-  "summary": "A comprehensive, VERY detailed 10-15 sentence paragraph that provides a thorough overview of the entire meeting. Synthesize ALL key topics, discussions, decisions, technical details, methodologies, results, problems, solutions, and important points from all sections. Include context, background, main themes, notable details, and specific information. When possible, attribute contributions to specific speakers (e.g., 'Speaker A explained...', 'The team identified...'). Be extremely thorough, specific, and include as much relevant detail as possible.",
+  "summary": "A comprehensive, intelligent meeting summary (20-30 sentences) in the style of Read.ai/Fireflies.ai that synthesizes ALL information from the summaries provided above. This should be a well-structured narrative that: (1) Provides full meeting context and background, (2) Documents ALL major topics, discussions, and decisions from all sections, (3) Includes technical details, methodologies, results, problems, and solutions, (4) Attributes contributions to specific speakers throughout, (5) Captures the complete flow and progression of the entire meeting, (6) Highlights key insights and important points, (7) Documents all questions and answers. Write professionally and comprehensively - someone reading this should understand the complete meeting. Use ONLY information from the summaries above - never add new information.",
   "speakers": [
     {{
       "name": "Speaker name (use actual names if mentioned, otherwise descriptive labels)",
-      "role": "Role, title, or expertise area if identifiable",
-      "summary": "A comprehensive, detailed 4-6 sentence summary of this speaker's contributions throughout the entire meeting. Include their main points, concerns, technical contributions, questions they asked, answers they provided, methodologies they discussed, results they shared, problems they identified, solutions they proposed, and any specific insights or expertise they demonstrated. Consolidate information from all sections. Be specific and detailed.",
-      "action_items": ["Specific action item assigned to or mentioned by this speaker", "Another action item from this speaker"]
+      "role": "Role or title if identifiable from the summaries, otherwise null",
+      "summary": "A comprehensive 6-10 sentence summary of this speaker's contributions throughout the ENTIRE meeting, consolidating information from all sections. Include: their main points and arguments across all sections, questions they asked, answers they provided, technical contributions, concerns raised, solutions proposed, results shared, methodologies discussed, and unique insights. Be thorough and specific - capture the complete essence of this speaker's participation. Use ONLY information from the summaries provided.",
+      "action_items": ["Action item 1 with full context", "Action item 2 with full context"]
     }}
   ],
-  "action_items": ["General action items not assigned to specific speakers"],
-  "decisions": ["Consolidated decision 1 with full context", "Consolidated decision 2 with full context"]
+  "action_items": ["General action items not assigned to specific speakers (with full context)"],
+  "decisions": ["Consolidated decision 1 with full context including who decided and why", "Consolidated decision 2 with full context"]
 }}
 
-Rules:
-- summary must be comprehensive and VERY detailed (10-15 sentences minimum)
-- Synthesize ALL key information from all sections - include technical details, methodologies, results, problems, solutions
-- Include ALL main topics, discussions, context, and important details
-- For each speaker, provide a comprehensive, detailed 4-6 sentence summary of their contributions across the entire meeting
-- Consolidate speaker action items from all sections, removing duplicates but keeping all unique items
-- Remove duplicate general action items and decisions, but keep all unique ones
-- Be specific about action items - include what needs to be done, by whom if mentioned, and any context
-- Be specific about decisions - include what was decided, why if mentioned, and any context
-- action_items must be an array of strings (specific descriptions)
-- decisions must be an array of strings (with context)
-- CRITICAL: All string values must be properly escaped. Use \\n for newlines, escape all quotes with \\", and ensure valid JSON syntax
-- Do not include actual newlines or unescaped quotes in string values
+QUALITY STANDARDS (Like Read.ai/Fireflies.ai):
+- **Summary Quality**: 20-30 sentences, professional tone, comprehensive coverage of entire meeting, clear structure, tells the complete story
+- **Speaker Consolidation**: Merge information about each speaker from all sections into comprehensive profiles
+- **Action Items**: Consolidate ALL action items from all sections, remove duplicates, keep full context
+- **Decisions**: Consolidate ALL decisions from all sections, remove duplicates, keep full context including who and why
+- **Completeness**: Include ALL major topics, technical details, methodologies, results, problems, solutions from all sections
+- **Attribution**: Maintain speaker attribution throughout the consolidated summary
+- **Accuracy**: Use ONLY information from the provided summaries - never add new information
+- **Structure**: Write in a logical flow that tells the complete story of the meeting from start to finish
 
-JSON:`);
+TECHNICAL REQUIREMENTS:
+- summary: 20-30 sentences, comprehensive coverage of entire meeting
+- speakers: Consolidated speaker profiles with 6-10 sentence summaries covering entire meeting
+- action_items: Consolidated list with duplicates removed, full context preserved
+- decisions: Consolidated list with duplicates removed, full context preserved
+- CRITICAL: All string values must be properly escaped. Use \\n for newlines, escape all quotes with \\", ensure valid JSON syntax
+- Your response must start with an opening brace and end with a closing brace - no other text
+
+EXAMPLE OF CORRECT JSON FORMAT:
+{{
+  "summary": "A detailed summary paragraph here with escaped quotes like \\"example\\" and newlines as \\n",
+  "speakers": [
+    {{
+      "name": "Speaker 1",
+      "role": "Data Scientist",
+      "summary": "Speaker 1 discussed...",
+      "action_items": ["Action item 1", "Action item 2"]
+    }}
+  ],
+  "action_items": ["General action 1"],
+  "decisions": ["Decision 1"]
+}}
+
+Remember: Return ONLY valid JSON. No explanations, no markdown, no code blocks. Just the JSON object starting with {{ and ending with }}.`);
 
     try {
       // Format speakers info for consolidation
@@ -513,11 +690,20 @@ Context:
 
 Question: {question}
 
+CRITICAL ANTI-HALLUCINATION RULES:
+- ONLY use information explicitly stated in the context above
+- DO NOT infer, assume, or add details that are not directly mentioned in the context
+- DO NOT make up facts, numbers, or specific values that aren't in the context
+- If the answer is not in the context, say "I don't have that information in the meeting transcript."
+- Use exact terminology from the context when possible
+- Paraphrase accurately - stay true to what was actually said
+
 Instructions:
 - Use only information from the context above
 - If the answer is not in the context, say "I don't have that information in the meeting transcript."
 - Keep your answer concise (under 150 words)
 - Use bullet points when helpful
+- Be accurate and truthful - do not add information that isn't in the context
 
 Answer:`);
 

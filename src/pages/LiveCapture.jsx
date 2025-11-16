@@ -84,28 +84,11 @@ const LiveCapture = () => {
   }, []);
 
   const handleSnippetTranscription = useCallback((blob) => {
-    if (!blob || !blob.size) return;
-
-    snippetQueueRef.current = snippetQueueRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          const arrayBuffer = await blob.arrayBuffer();
-          const partial = await electronAPI.transcribeSnippet({
-            arrayBuffer,
-            extension: 'webm',
-            language: DEFAULT_LANGUAGE,
-          });
-          if (partial) {
-            setTranscript((previous) => `${previous}\n${partial}`.trim());
-            pushLog('Live snippet transcribed.', { source: 'whisper' });
-          }
-        } catch (snippetError) {
-          console.error('Failed to transcribe live snippet', snippetError);
-          pushLog('Failed to transcribe snippet chunk.', { source: 'error' });
-        }
-      });
-  }, [pushLog]);
+    // Disable real-time transcription - we'll only show the full transcript after recording stops
+    // WebM chunks from MediaRecorder are fragments, not standalone files, so they often fail
+    // We'll skip all chunk transcription and only do the full transcription at the end
+    // This prevents partial transcripts from appearing during recording
+  }, []);
 
   const stopMediaStream = () => {
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -255,10 +238,12 @@ const LiveCapture = () => {
         finalizeRecording(mimeType);
       };
 
-      recorder.start(4000);
+      // Use longer intervals for more reliable chunk transcription (10 seconds)
+      // Note: Real-time transcription is experimental - full transcription happens when you stop
+      recorder.start(10000);
       setStatus({
         stage: 'recording',
-        message: 'Listening... live transcript will appear below.',
+        message: 'Listening... Full transcription will appear when you stop recording.',
         percent: 25,
       });
       pushLog('Live capture started.', { source: 'ui' });
@@ -294,8 +279,7 @@ const LiveCapture = () => {
       <header className="space-y-2">
         <h3 className="text-xl font-semibold">Live Capture</h3>
         <p className="text-sm text-muted-foreground">
-          Capture microphone audio in real time. Live snippets use Whisper.cpp locally; once you stop, the full
-          recording is transcribed, summarised, and saved automatically.
+          Capture microphone audio in real time. Once you stop recording, the full audio is transcribed, summarised, and saved automatically.
         </p>
       </header>
 
@@ -338,10 +322,10 @@ const LiveCapture = () => {
             <div className="grid h-full place-items-center text-muted-foreground">
               <p>
                 {isRecording
-                  ? 'Listening for audio...'
+                  ? 'Recording in progress... Full transcript will appear after you stop.'
                   : processing
-                    ? 'Finalising capture...'
-                    : 'Live transcript will display here once you start recording.'}
+                    ? 'Finalising capture and generating transcript...'
+                    : 'Transcript will appear here after you stop recording.'}
               </p>
             </div>
           )}

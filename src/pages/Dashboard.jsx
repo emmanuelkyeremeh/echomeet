@@ -84,7 +84,7 @@ const Dashboard = () => {
           {meetings.map((meeting) => (
             <div
               key={meeting.id}
-              className="group relative flex h-full flex-col gap-3 rounded-xl border bg-card/70 p-5 shadow-sm transition hover:shadow-lg"
+              className="group relative flex h-full flex-col gap-3 rounded-xl border bg-card/70 p-5 pr-12 shadow-sm transition hover:shadow-lg"
             >
               <Link
                 to={`/transcripts/${meeting.id}`}
@@ -98,7 +98,7 @@ const Dashboard = () => {
                     {formatDistanceToNow(meeting.created_at, { addSuffix: true })}
                   </span>
                 </div>
-                <h4 className="text-lg font-semibold text-foreground group-hover:text-primary">
+                <h4 className="text-lg font-semibold text-foreground group-hover:text-primary pr-2">
                   {meeting.title}
                 </h4>
                 <p className="text-sm text-muted-foreground line-clamp-3">{meeting.summary}</p>

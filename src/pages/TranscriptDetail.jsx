@@ -6,14 +6,22 @@ import { Button } from '@components/ui/Button.jsx';
 import { useMeeting } from '@hooks/useMeeting.js';
 import { answerMeetingQuestion } from '@services/llm.js';
 import { retrieveMeetingContext } from '@services/embeddings.js';
+import { exportMeetingSummaryPDF } from '@utils/pdf.js';
+import { useTheme } from '@hooks/useTheme.js';
+import { Download, Edit2, Check, X } from 'lucide-react';
+import { electronAPI } from '@utils/electron.js';
 
 const TranscriptDetail = () => {
   const { id } = useParams();
-  const { meeting, loading } = useMeeting(id);
+  const { meeting, loading, refresh } = useMeeting(id);
+  const { theme } = useTheme();
   const [chatHistory, setChatHistory] = useState([]);
   const [prompt, setPrompt] = useState('');
   const [thinking, setThinking] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [editedTitle, setEditedTitle] = useState('');
+  const [savingTitle, setSavingTitle] = useState(false);
 
   const actionItems = useMemo(() => {
     if (!meeting?.action_items) return [];
@@ -38,6 +46,59 @@ const TranscriptDetail = () => {
   useEffect(() => {
     setChatHistory([]);
   }, [id]);
+
+  useEffect(() => {
+    if (meeting?.title) {
+      setEditedTitle(meeting.title);
+    }
+  }, [meeting?.title]);
+
+  const handleStartEditTitle = () => {
+    setEditedTitle(meeting?.title || '');
+    setIsEditingTitle(true);
+  };
+
+  const handleCancelEditTitle = () => {
+    setEditedTitle(meeting?.title || '');
+    setIsEditingTitle(false);
+  };
+
+  const handleSaveTitle = async () => {
+    if (!meeting || !editedTitle.trim()) {
+      handleCancelEditTitle();
+      return;
+    }
+
+    if (editedTitle.trim() === meeting.title) {
+      setIsEditingTitle(false);
+      return;
+    }
+
+    setSavingTitle(true);
+    try {
+      const updatedMeeting = {
+        ...meeting,
+        title: editedTitle.trim(),
+      };
+      await electronAPI.saveMeeting(updatedMeeting);
+      await refresh();
+      setIsEditingTitle(false);
+    } catch (error) {
+      console.error('Failed to save meeting title:', error);
+      alert('Failed to save meeting title. Please try again.');
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleTitleKeyDown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleSaveTitle();
+    } else if (e.key === 'Escape') {
+      handleCancelEditTitle();
+    }
+  };
 
   const handleAsk = async (event) => {
     event.preventDefault();
@@ -110,11 +171,62 @@ const TranscriptDetail = () => {
   return (
     <section className="grid gap-8">
       <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h3 className="text-2xl font-semibold text-foreground">{meeting.title}</h3>
+        <div className="flex-1 min-w-0">
+          {isEditingTitle ? (
+            <div className="flex items-center gap-2">
+              <Input
+                value={editedTitle}
+                onChange={(e) => setEditedTitle(e.target.value)}
+                onKeyDown={handleTitleKeyDown}
+                disabled={savingTitle}
+                className="text-2xl font-semibold h-auto py-1"
+                autoFocus
+              />
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleSaveTitle}
+                disabled={savingTitle || !editedTitle.trim()}
+                className="h-8 w-8 p-0"
+              >
+                <Check className="h-4 w-4" />
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleCancelEditTitle}
+                disabled={savingTitle}
+                className="h-8 w-8 p-0"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 group">
+              <h3 className="text-2xl font-semibold text-foreground">{meeting.title}</h3>
+              <button
+                onClick={handleStartEditTitle}
+                className="opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
+                title="Edit meeting title"
+              >
+                <Edit2 className="h-4 w-4" />
+              </button>
+            </div>
+          )}
           <p className="text-sm text-muted-foreground">Summary, transcript, and conversational insights.</p>
         </div>
-        <Button variant="outline">Export transcript</Button>
+        <Button 
+          variant="outline" 
+          onClick={() => {
+            if (meeting) {
+              exportMeetingSummaryPDF(meeting, { theme });
+            }
+          }}
+          className="flex items-center gap-2"
+        >
+          <Download className="h-4 w-4" />
+          Export PDF
+        </Button>
       </header>
 
       <Tabs.Root defaultValue="summary" className="grid gap-6">
@@ -189,12 +301,59 @@ const TranscriptDetail = () => {
         </Tabs.Content>
 
         <Tabs.Content value="transcript" className="rounded-xl border bg-card/80 p-6">
-          <article className="prose prose-sm max-w-none dark:prose-invert">
-            <p>
-              {meeting.transcript ||
-                'Transcript placeholder. Once Whisper.cpp runs, the full transcript will render here with speaker diarization.'}
-            </p>
-          </article>
+          {meeting.metadata?.segments && Array.isArray(meeting.metadata.segments) && meeting.metadata.segments.length > 0 ? (
+            <div className="space-y-4">
+              {meeting.metadata.segments.map((segment, index) => {
+                const formatTimestamp = (timestamp) => {
+                  if (!timestamp) return '';
+                  // Handle format like "00:00:04,240" or "00:04:24"
+                  const timeStr = timestamp.replace(',', '.');
+                  const parts = timeStr.split(':');
+                  if (parts.length === 3) {
+                    const hours = parseInt(parts[0], 10);
+                    const minutes = parseInt(parts[1], 10);
+                    const seconds = parseFloat(parts[2]);
+                    if (hours > 0) {
+                      return `${hours}:${minutes.toString().padStart(2, '0')}:${Math.floor(seconds).toString().padStart(2, '0')}`;
+                    }
+                    return `${minutes}:${Math.floor(seconds).toString().padStart(2, '0')}`;
+                  }
+                  return timestamp;
+                };
+
+                const startTime = segment.timestamps?.from || segment.start || '';
+                const formattedTime = formatTimestamp(startTime);
+
+                return (
+                  <div
+                    key={index}
+                    className="group flex gap-4 rounded-lg border bg-background/50 p-4 transition hover:bg-background hover:shadow-sm"
+                  >
+                    <div className="flex-shrink-0">
+                      <span className="inline-flex items-center rounded-md bg-muted px-2 py-1 text-xs font-mono font-medium text-muted-foreground">
+                        {formattedTime || `[${index}]`}
+                      </span>
+                    </div>
+                    <div className="flex-1">
+                      <p className="text-sm leading-relaxed text-foreground">
+                        {segment.text || segment.content || ''}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : meeting.transcript ? (
+            <article className="prose prose-sm max-w-none dark:prose-invert">
+              <p className="text-sm leading-relaxed text-foreground whitespace-pre-wrap">
+                {meeting.transcript}
+              </p>
+            </article>
+          ) : (
+            <div className="text-center py-12 text-muted-foreground">
+              <p>Transcript placeholder. Once Whisper.cpp runs, the full transcript will render here with timestamps.</p>
+            </div>
+          )}
         </Tabs.Content>
 
         <Tabs.Content value="chat" className="grid gap-4 rounded-xl border bg-card/80 p-6">

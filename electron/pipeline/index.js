@@ -114,9 +114,21 @@ export const transcribeSnippet = async ({ buffer, extension = 'webm', language =
   const nodeBuffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   await fs.writeFile(tempFile, nodeBuffer);
 
+  let audioFile = tempFile;
+
   try {
+    // Convert to WAV if needed (Whisper.cpp requires WAV format)
+    if (sanitizedExtension !== 'wav') {
+      const { outputFile } = await extractAudio({
+        inputPath: tempFile,
+        outputDir: tempDir,
+        format: 'wav',
+      });
+      audioFile = outputFile;
+    }
+
     const transcription = await transcribeWithWhisper({
-      audioPath: tempFile,
+      audioPath: audioFile,
       language,
       outputDir: tempDir,
     });
@@ -130,7 +142,13 @@ export const transcribeSnippet = async ({ buffer, extension = 'webm', language =
 
     return transcription.transcript.trim();
   } finally {
+    // Clean up both original and converted files
     await fs.rm(tempFile, { force: true });
+    if (audioFile !== tempFile) {
+      await fs.rm(audioFile, { force: true }).catch(() => {
+        // Ignore errors if file was already deleted
+      });
+    }
   }
 };
 

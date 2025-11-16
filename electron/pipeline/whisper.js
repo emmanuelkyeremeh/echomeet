@@ -111,6 +111,8 @@ export const transcribeWithWhisper = async ({
     message: 'Running Whisper.cpp locally...',
   });
 
+  let stderrOutput = '';
+
   await new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       cwd: path.dirname(modelPath),
@@ -128,6 +130,7 @@ export const transcribeWithWhisper = async ({
 
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString();
+      stderrOutput += text;
       if (text.trim()) {
         onProgress?.({
           stage: 'transcribe',
@@ -137,14 +140,30 @@ export const transcribeWithWhisper = async ({
     });
 
     child.on('error', (error) => {
-      reject(error);
+      reject(new Error(`Failed to spawn Whisper.cpp: ${error.message}\nBinary: ${binary}\nArgs: ${args.join(' ')}`));
     });
 
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
       if (code === 0) {
-        resolve();
+        // Verify output file exists before proceeding
+        try {
+          await fs.access(txtPath);
+          resolve();
+        } catch (error) {
+          reject(new Error(
+            `Whisper.cpp completed but output file not found: ${txtPath}\n` +
+            `Stderr: ${stderrOutput || '(no stderr output)'}\n` +
+            `This usually means Whisper.cpp failed silently. Check your audio file format and Whisper.cpp installation.`
+          ));
+        }
       } else {
-        reject(new Error(`Whisper.cpp exited with code ${code}`));
+        reject(new Error(
+          `Whisper.cpp exited with code ${code}\n` +
+          `Stderr: ${stderrOutput || '(no stderr output)'}\n` +
+          `Binary: ${binary}\n` +
+          `Audio file: ${audioPath}\n` +
+          `Model: ${modelPath}`
+        ));
       }
     });
   });
